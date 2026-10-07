@@ -30,7 +30,7 @@ class RotationRenderer {
         this.itk_container = $("#" + divID).css({ 'width': '100%' });
 
         if (this.itk_container.find('.mainITKContainer').length == 0) {
-            this.itk_container.append(`<div class="row mainITKContainer ` + (this.data.options.show_transcript ? 'withTranscript' : '') + `">
+            this.itk_container.append(`<div class="row mainITKContainer view-` + this.initialLayout + (this.data.options.show_transcript ? ' withTranscript' : '') + `">
                 <div class="col-auto left-transcript"><div class="transcript"></div></div>
                 <div class="col col-auto chart-div"><div class="charts"></div></div>
                 <div class="col col-12 bottom-transcript"><div class="transcript"></div></div>
@@ -77,11 +77,27 @@ class RotationRenderer {
         return rotationData;
     }
 
+    dispose() {
+        if (this.resizeNamespace) {
+            $(window).off(this.resizeNamespace);
+        }
+        if (this.chart && !this.chart.isDisposed()) {
+            this.chart.dispose();
+        }
+        this.chart = null;
+    }
+
     render() {
         let self = this;
 
-        // Initialize the echarts instance based on the prepared dom
-        self.chart = echarts.init(self.itk_container.find('.charts')[0]);
+        // Initialize the echarts instance based on the prepared dom, disposing any
+        // instance left over from a previous render on the same element
+        const chartDom = self.itk_container.find('.charts')[0];
+        const existingChart = echarts.getInstanceByDom(chartDom);
+        if (existingChart) {
+            existingChart.dispose();
+        }
+        self.chart = echarts.init(chartDom);
 
         self.renderChart();
 
@@ -106,13 +122,28 @@ class RotationRenderer {
         else
             this.itk_container.find('.transcript').hide();
 
-        // resize all charts when the windows is resized
+        // resize the chart when the windows is resized
+        self.resizeNamespace = self.resizeNamespace || '.rotationRenderer' + Math.random().toString(36).slice(2);
+        $(window).off(self.resizeNamespace);
         if (typeof _ !== 'undefined' && typeof _.debounce === 'function') {
-            $(window).on('resize', _.debounce(function () {
-                $(".charts").each(function () {
-                    var id = $(this).attr('_echarts_instance_');
-                    window.echarts.getInstanceById(id).resize();
-                });
+            $(window).on('resize' + self.resizeNamespace, _.debounce(function () {
+                if (self.chart && !self.chart.isDisposed()) {
+                    self.chart.resize();
+                }
+            }, 500));
+
+            // Re-render this chart when it crosses the mobile/desktop boundary so
+            // the toolbox is shown or hidden accordingly.
+            self.wasNarrowViewport = self.isNarrowViewport();
+            $(window).on('resize' + self.resizeNamespace, _.debounce(function () {
+                if (!self.chart || self.chart.isDisposed()) {
+                    return;
+                }
+                let isNarrow = self.isNarrowViewport();
+                if (isNarrow !== self.wasNarrowViewport) {
+                    self.wasNarrowViewport = isNarrow;
+                    self.renderChart();
+                }
             }, 500));
         }
     }
@@ -162,6 +193,7 @@ class RotationRenderer {
         });
 
         // Add a click event on the chart to scroll to the corresponding item in the transcript
+        self.chart.off('click');
         self.chart.on('click', function (params) {
             if (!params.data.divId)
                 return;
@@ -169,6 +201,10 @@ class RotationRenderer {
             let element = self.getVisibleTranscriptDiv().find('.' + params.data.divId + " h4");
             if (element.length == 0)
                 element = self.getVisibleTranscriptDiv().find('.' + params.data.divId);
+
+            // No visible transcript (e.g. show_transcript = false): nothing to scroll to
+            if (element.length == 0)
+                return;
 
             self.noFocusUpdate = true;
 
@@ -562,8 +598,7 @@ class RotationRenderer {
                 const x = start[0];
                 let y = start[1];
 
-                const style = api.style();
-                style.opacity = 0.5;
+                const color = api.visual('color');
 
                 if (params.context.rendered == undefined) {
                     // Start of a new rendering round
@@ -577,9 +612,6 @@ class RotationRenderer {
                 }
 
                 params.context.rendered = true;
-
-                // Remove the default emphasis style
-                api.styleEmphasis({});
 
                 if (type == 'rotation_item') {
 
@@ -644,7 +676,10 @@ class RotationRenderer {
                             shape: {
                                 points: points
                             },
-                            style: style,
+                            style: {
+                                fill: color,
+                                opacity: 0.5,
+                            },
                             emphasis: {
                                 style: {
                                     shadowBlur: 4,
@@ -753,11 +788,10 @@ class RotationRenderer {
                         shape: {
                             points: points
                         },
-                        style: api.style({
-                            fill: style.fill,
-                            stroke: style.fill,
-                            textFill: '#000',
-                        }),
+                        style: {
+                            fill: color,
+                            stroke: color,
+                        },
                         emphasis: {
                             style: {
                                 shadowBlur: 4,
@@ -1120,6 +1154,8 @@ class RotationRenderer {
             },
             className: "rotation-tooltip",
             formatter: function (params) {
+                if (!params.data) return '';
+
                 if (params.data.type == 'rotation_item') {
                     let start = params.data.startDate.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: '2-digit' });
                     let end = params.data.endDate.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: '2-digit' });
@@ -1173,6 +1209,7 @@ class RotationRenderer {
                     "icon": 'path://M18.15,12.99c-.06-.07-.14-.13-.23-.17l-.38-.15c.33-.93.51-1.92.51-2.96,0-3-1.49-5.65-3.77-7.26l-3.03,2.72c1.72.79,2.91,2.53,2.91,4.54,0,.54-.09,1.07-.25,1.56l-.44-.17c-.3-.12-.64.03-.76.33-.04.1-.05.21-.03.31l.79,4.82c.06.32.36.53.68.47.1-.02.19-.06.27-.13l3.66-3.1c.25-.21.28-.58.07-.82ZM6.94,5.24c.46-.23.97-.39,1.5-.47l.13.59c.07.32.38.52.69.45.1-.02.2-.07.28-.14l3.59-3.31c.23-.22.24-.59.02-.83-.07-.07-.16-.13-.26-.16L8.3.02c-.31-.09-.63.09-.73.39-.03.09-.03.19-.01.29l.06.27c-1.12.2-2.16.6-3.1,1.17l2.41,3.09ZM5.88,5.96l-2.39-3.06c-.98.82-1.79,1.84-2.34,3.01l3.62,1.44c.29-.53.66-1,1.11-1.39ZM4.17,9.72c0-.41.05-.81.14-1.19l-3.63-1.44c-.18.57-.3,1.16-.35,1.77l3.84,1.1c0-.08,0-.16,0-.24ZM9.17,14.72c-1.59,0-3-.74-3.92-1.9l.42-.38c.24-.22.26-.59.04-.83-.07-.08-.16-.14-.26-.17l-4.66-1.47c-.31-.09-.64.08-.73.39-.03.1-.03.2,0,.3l1.12,4.66c.07.31.39.51.7.43.09-.02.18-.07.25-.13l.23-.21c1.63,1.94,4.07,3.18,6.8,3.18,1.3,0,2.54-.28,3.66-.79l-.8-3.99c-.81.56-1.79.9-2.86.9Z',
                     onclick: function () {
                         self.initialLayout = 'donut';
+                        self.setContainerHeightForLayout();
                         self.renderChart();
                     }
                 },
@@ -1182,6 +1219,7 @@ class RotationRenderer {
                     "icon": 'path://M4.63,0H0v10.01h4.97c.07,0,.13-.05.19-.14l2.61-4.14c.17-.28.23-.89.12-1.35-.03-.15-.08-.27-.13-.35L5.16.12c-.05-.08-.11-.12-.17-.12h-.37ZM11.9,4.38c-.03-.15-.08-.27-.13-.35L9.17.12c-.05-.08-.11-.12-.17-.12h-.37s-2.26,0-2.26,0v.03s.06.05.08.09l2.6,3.9c.06.08.1.21.13.35.1.47.05,1.07-.12,1.35l-2.61,4.14s-.05.07-.08.09v.04h2.6c.07,0,.13-.05.19-.14l2.61-4.14c.17-.28.23-.89.12-1.35ZM18.28,4.38c-.03-.15-.08-.27-.13-.35L15.55.12c-.05-.08-.11-.12-.17-.12h-.37s-4.63,0-4.63,0v.03s.06.05.08.09l2.6,3.9c.06.08.1.21.13.35.1.47.05,1.07-.12,1.35l-2.61,4.14s-.05.07-.08.09v.04h4.97c.07,0,.13-.05.19-.14l2.61-4.14c.17-.28.23-.89.12-1.35Z',
                     onclick: function () {
                         self.initialLayout = 'horizontal';
+                        self.setContainerHeightForLayout();
                         self.renderChart();
                     }
                 },
@@ -1191,7 +1229,32 @@ class RotationRenderer {
             }
         };
 
+        // On a narrow (mobile) display, hide the toolbox entirely so the tools
+        // don't crowd the chart.
+        if (self.isNarrowViewport())
+            option.toolbox.show = false;
+
         return option;
+    }
+
+    /**
+     * True when the chart is rendered in a narrow/mobile-sized area. Based on the
+     * actual chart width (the renderer is embedded in third-party pages, so the
+     * window size isn't reliable) with a fallback to the window width.
+     */
+    isNarrowViewport() {
+        let width = 0;
+
+        try {
+            width = this.chart ? this.chart.getWidth() : 0;
+        } catch (e) {
+            width = 0;
+        }
+
+        if (!width)
+            width = this.itk_container.find('.charts').width() || window.innerWidth || 0;
+
+        return width > 0 && width < 600;
     }
 
     getHTMLFormatedDescription(description) {
@@ -1215,6 +1278,13 @@ class RotationRenderer {
 
     toggleTranscription() {
         this.itk_container.find('.mainITKContainer').toggleClass('withTranscript');
+        this.chart.resize();
+    }
+
+    setContainerHeightForLayout() {
+        this.itk_container.find('.mainITKContainer')
+            .removeClass('view-horizontal view-donut')
+            .addClass('view-' + this.initialLayout);
         this.chart.resize();
     }
 
