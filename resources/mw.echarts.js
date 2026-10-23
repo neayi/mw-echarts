@@ -56,7 +56,7 @@ var ECharts_controller = (function () {
 								renderer.render();
 								$(div).show();
 
-								// Add an edit button when the user is connected and has edit rights (wgIsProbablyEditable is the quick and dirty trick for that): 
+								// Add an edit button when the user is connected and has edit rights (wgIsProbablyEditable is the quick and dirty trick for that):
 								self.addEditButton(div.id, title);
 
 							} else {
@@ -121,7 +121,7 @@ var ECharts_controller = (function () {
 					$(this).css('width', '100%');
 					$(this).parent().css('width', '100%');
 				}
-	
+
 				$(this).show();
 
 				var myChart = echarts.init(this);
@@ -235,7 +235,7 @@ var ECharts_controller = (function () {
 						orient: 'vertical',
 						left: 'left',
 						top: 'center'
-					},   
+					},
 					series: [
 						{
 						type: 'pie',
@@ -280,7 +280,7 @@ var ECharts_controller = (function () {
 					$(this).css('width', '100%');
 					$(this).parent().css('width', '100%');
 				}
-	
+
 				$(this).show();
 
 				var myChart = echarts.init(this);
@@ -338,12 +338,12 @@ var ECharts_controller = (function () {
 
 		addEditButton: function(divId, title) {
 			if (mw.config.get('wgIsProbablyEditable')) {
-				$("#" + divId + "_container").append(`<span class="mw-editsection">
+				$("#" + divId + "_container").append(`<span class="mw-editsection" style="z-index: 5000; position: relative;">
 					<span class="mw-editsection-bracket">[</span><a target="_blank" href="/extensions/ECharts/editor/editor.html?wiki=${encodeURIComponent(title)}" class="mw-editsection-visualeditor" title="${mw.msg('echarts-edit-graph')}">${mw.msg('echarts-edit-graph')}</a>
 					<span class="mw-editsection-bracket">]</span></span>`);
-			}	
+			}
 		}
-		
+
 	}; // return line 26
 }());
 
@@ -353,7 +353,7 @@ window.EChartsController = ECharts_controller;
 	$(document)
 		.ready(function () {
 			window.EChartsController.initialize();
-			
+
 			// resize all charts when the windows is resized
 			$(window).on('resize', OO.ui.debounce(function() {
 				$(".charts").each(function(){
