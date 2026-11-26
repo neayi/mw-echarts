@@ -1,6 +1,23 @@
 
+/**
+ * Debounce without dependency (replaces Underscore's _.debounce).
+ */
+function debounce(fn, wait) {
+    let timer = null;
+    const debounced = function (...args) {
+        clearTimeout(timer);
+        timer = setTimeout(() => fn.apply(this, args), wait);
+    };
+    debounced.cancel = () => clearTimeout(timer);
+    return debounced;
+}
+
 class RotationRenderer {
-    constructor(divID, rotationData) {
+    /**
+     * @param {string|HTMLElement} target id of the container element, or the element itself
+     * @param {object|object[]} rotationData the itinerary (see test/test.json)
+     */
+    constructor(target, rotationData) {
         this.barHeight = 100;
 
         this.currentFocusIndex = null;
@@ -27,15 +44,22 @@ class RotationRenderer {
 
         this.data = rotationData;
 
-        this.itk_container = $("#" + divID).css({ 'width': '100%' });
+        this.container = typeof target === 'string' ? document.getElementById(target) : target;
+        if (!(this.container instanceof HTMLElement))
+            throw new Error('RotationRenderer: container element not found (' + target + ')');
+        this.container.style.width = '100%';
 
-        if (this.itk_container.find('.mainITKContainer').length == 0) {
-            this.itk_container.append(`<div class="row mainITKContainer view-` + this.initialLayout + (this.data.options.show_transcript ? ' withTranscript' : '') + `">
-                <div class="col-auto left-transcript"><div class="transcript"></div></div>
+        if (!this.container.querySelector('.mainITKContainer')) {
+            this.container.insertAdjacentHTML('beforeend', `<div class="row mainITKContainer view-` + this.initialLayout + (this.data.options.show_transcript ? ' withTranscript' : '') + `">
                 <div class="col col-auto chart-div"><div class="charts"></div></div>
                 <div class="col col-12 bottom-transcript"><div class="transcript"></div></div>
             </div>`);
         }
+    }
+
+    /** All elements matching the selector, inside this renderer's container only. */
+    findAll(selector) {
+        return Array.from(this.container.querySelectorAll(selector));
     }
 
     fixRotationData(rotationData) {
@@ -77,9 +101,19 @@ class RotationRenderer {
         return rotationData;
     }
 
+    /**
+     * Release everything this renderer holds: the ECharts instance and all the
+     * event listeners it added (container and window). Call it before removing
+     * the container, or before creating a new renderer on the same element.
+     */
     dispose() {
-        if (this.resizeNamespace) {
-            $(window).off(this.resizeNamespace);
+        if (this.listeners) {
+            this.listeners.abort();
+            this.listeners = null;
+        }
+        if (this.debouncers) {
+            this.debouncers.forEach((d) => d.cancel());
+            this.debouncers = null;
         }
         if (this.chart && !this.chart.isDisposed()) {
             this.chart.dispose();
@@ -90,9 +124,15 @@ class RotationRenderer {
     render() {
         let self = this;
 
+        // Listeners from a previous render are removed in one go.
+        if (self.listeners)
+            self.listeners.abort();
+        self.listeners = new AbortController();
+        const signal = self.listeners.signal;
+
         // Initialize the echarts instance based on the prepared dom, disposing any
         // instance left over from a previous render on the same element
-        const chartDom = self.itk_container.find('.charts')[0];
+        const chartDom = self.container.querySelector('.charts');
         const existingChart = echarts.getInstanceByDom(chartDom);
         if (existingChart) {
             existingChart.dispose();
@@ -101,59 +141,77 @@ class RotationRenderer {
 
         self.renderChart();
 
+        const transcripts = self.findAll('.transcript');
         if (self.data.options.show_transcript) {
             var html = this.buildHTML();
-            this.itk_container.find('.transcript').html(html);
-            this.itk_container.find('.transcript').show();
-            this.itk_container.find('.transcript .rotation_item').on("click", function () {
-                $(this).toggleClass('show-all');
+            transcripts.forEach((el) => {
+                el.innerHTML = html;
+                el.style.display = '';
             });
 
-            this.itk_container.find('.transcript .rotation_item').on("mouseover", function () {
-                self.highlightItem(self.getElementID(this));
-            });
-
-            // Add a click event on the transcript to scroll to the corresponding item in the chart
-            this.itk_container.find('.transcript .intervention').on('mouseover', function (e) {
-                self.highlightItem(self.getElementID(this));
-                e.stopPropagation();
-            });
+            // Event delegation: one listener on the container covers the transcript.
+            self.container.addEventListener('mouseover', function (e) {
+                // An intervention takes precedence over the step that contains it
+                const target = e.target.closest('.transcript .intervention') ?? e.target.closest('.transcript .rotation_item');
+                if (target && self.container.contains(target))
+                    self.highlightItem(self.getElementID(target));
+            }, { signal });
         }
         else
-            this.itk_container.find('.transcript').hide();
+            transcripts.forEach((el) => { el.style.display = 'none'; });
 
         // resize the chart when the windows is resized
-        self.resizeNamespace = self.resizeNamespace || '.rotationRenderer' + Math.random().toString(36).slice(2);
-        $(window).off(self.resizeNamespace);
-        if (typeof _ !== 'undefined' && typeof _.debounce === 'function') {
-            $(window).on('resize' + self.resizeNamespace, _.debounce(function () {
-                if (self.chart && !self.chart.isDisposed()) {
-                    self.chart.resize();
-                }
-            }, 500));
+        const onResize = debounce(function () {
+            if (self.chart && !self.chart.isDisposed()) {
+                self.chart.resize();
+            }
+        }, 500);
 
-            // Re-render this chart when it crosses the mobile/desktop boundary so
-            // the toolbox is shown or hidden accordingly.
-            self.wasNarrowViewport = self.isNarrowViewport();
-            $(window).on('resize' + self.resizeNamespace, _.debounce(function () {
-                if (!self.chart || self.chart.isDisposed()) {
-                    return;
-                }
-                let isNarrow = self.isNarrowViewport();
-                if (isNarrow !== self.wasNarrowViewport) {
-                    self.wasNarrowViewport = isNarrow;
-                    self.renderChart();
-                }
-            }, 500));
+        // Re-render this chart when it crosses the mobile/desktop boundary so
+        // the toolbox is shown or hidden accordingly.
+        self.wasNarrowViewport = self.isNarrowViewport();
+        const onBoundary = debounce(function () {
+            if (!self.chart || self.chart.isDisposed()) {
+                return;
+            }
+            let isNarrow = self.isNarrowViewport();
+            if (isNarrow !== self.wasNarrowViewport) {
+                self.wasNarrowViewport = isNarrow;
+                self.renderChart();
+            }
+        }, 500);
+
+        (self.debouncers ?? []).forEach((d) => d.cancel());
+        self.debouncers = [onResize, onBoundary];
+
+        // Watch the container itself rather than the window: in an embedding page
+        // (e.g. Triple Performance) its width can change after the first render
+        // without any window resize (layout settling, sidebar, tabs...) (#49).
+        if (typeof ResizeObserver !== 'undefined') {
+            let lastWidth = self.container.clientWidth;
+            const observer = new ResizeObserver(() => {
+                const width = self.container.clientWidth;
+                if (width === lastWidth)
+                    return; // height changes (e.g. transcript expanded) don't matter
+                lastWidth = width;
+                onResize();
+                onBoundary();
+            });
+            observer.observe(self.container);
+            signal.addEventListener('abort', () => observer.disconnect());
+        }
+        else {
+            window.addEventListener('resize', onResize, { signal });
+            window.addEventListener('resize', onBoundary, { signal });
         }
     }
 
     resize() {
         this.chart.resize();
     }
-    
+
     getElementID(element) {
-        return element.classList.values().find(item => item.match(/Intervention_[0-9]+_[0-9]+|Step_[0-9]+/));
+        return Array.from(element.classList).find(item => item.match(/Intervention_[0-9]+_[0-9]+|Step_[0-9]+/));
     }
 
     renderChart() {
@@ -198,12 +256,12 @@ class RotationRenderer {
             if (!params.data.divId)
                 return;
 
-            let element = self.getVisibleTranscriptDiv().find('.' + params.data.divId + " h4");
-            if (element.length == 0)
-                element = self.getVisibleTranscriptDiv().find('.' + params.data.divId);
+            const transcript = self.getVisibleTranscriptDiv();
+            const item = transcript ? transcript.querySelector('.' + params.data.divId) : null;
+            const element = item ? (item.querySelector('h4') ?? item) : null;
 
             // No visible transcript (e.g. show_transcript = false): nothing to scroll to
-            if (element.length == 0)
+            if (!element)
                 return;
 
             self.noFocusUpdate = true;
@@ -212,16 +270,16 @@ class RotationRenderer {
                 self.noFocusUpdate = false;
             }, 1500);
 
-            element[0].scrollIntoView({ block: "start", block: "nearest" });
-
-            self.getVisibleTranscriptDiv().find('.' + params.data.divId).closest('.rotation_item').addClass("show-all");
+            element.scrollIntoView({ block: "nearest" });
 
             self.highlightItem(params.data.divId);
         });
     }
 
+    /** The transcript, when it is currently displayed, or null. */
     getVisibleTranscriptDiv() {
-        return this.itk_container.find('.transcript:visible');
+        // Same test as jQuery's :visible
+        return this.findAll('.transcript').find((el) => el.getClientRects().length > 0) ?? null;
     }
 
     highlightItem(divID) {
@@ -238,9 +296,9 @@ class RotationRenderer {
         self.currentFocusIndex = index;
         self.chart.dispatchAction({ type: 'highlight', dataIndex: index });
 
-        $(".rotation_item").removeClass('highlighted');
-        $(".intervention").removeClass('highlighted');
-        self.itk_container.find('.' + divID).addClass('highlighted');
+        // Only inside this renderer: several renderers can share the page
+        self.findAll('.rotation_item.highlighted, .intervention.highlighted').forEach((el) => el.classList.remove('highlighted'));
+        self.findAll('.' + divID).forEach((el) => el.classList.add('highlighted'));
     }
 
     getStepsOption() {
@@ -298,11 +356,16 @@ class RotationRenderer {
                     data: categories,
                     axisLabel: {
                         width: 100,
+                        // On a narrow (mobile) display, give the space of the
+                        // series names to the chart itself (#45)
+                        show: !self.isNarrowViewport(),
                     }
                 },
                 {
                     name: 'Température (°C)',
-                    max: 100,
+                    // Keep the climate diagram low in the chart, but never clip
+                    // a very rainy month
+                    max: (value) => Math.max(100, value.max),
                     show: false
                 }
             ],
@@ -332,7 +395,8 @@ class RotationRenderer {
         }
 
         if (this.data.options?.climate_data?.temperatures.length == 12 &&
-            this.data.options?.climate_data?.precipitations.length == 12) {
+            this.data.options?.climate_data?.precipitations.length == 12 &&
+            !self.isNarrowViewport()) {
             option.toolbox.feature.myToolShowClimate.show = true;
         }
 
@@ -412,7 +476,9 @@ class RotationRenderer {
             const month = new Date(i).getMonth();
             const temp = this.data.options.climate_data.temperatures[month];
             const precip = this.data.options.climate_data.precipitations[month];
-            data.push([i, precip / 5, precip, temp]);
+            // Ombrothermic scale P = 2T: 2 mm of precipitation are drawn at the
+            // same height as 1 °C, on the temperature axis (#44)
+            data.push([i, precip / 2, precip, temp]);
         }
 
         return {
@@ -421,7 +487,6 @@ class RotationRenderer {
             showSymbol: false,
             tooltip: {
                 formatter: function (params) {
-                    console.log(params);
                     const month = new Date(params.data[0]).getMonth();
                     const monthNames = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin",
                         "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"];
@@ -858,19 +923,12 @@ class RotationRenderer {
 
         self.data.steps.forEach((item, index) => {
 
-            let visibility = 'invisible';
-            if (item.interventions?.length > 0)
-                visibility = "visible";
-
-            let collapseButton = '<div class="collapse-button ' + visibility + '"><i class="fa fa-chevron-down" aria-hidden="true"></i></div>';
-
             let start = item.startDate.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: '2-digit' });
             let end = item.endDate.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: '2-digit' });
 
             let dates = '<b>' + item.duration + ' mois</b> (' + start + ' ➜ ' + end + ')';
 
             html += '<div class="Step_' + index + ' rotation_item text-start" style="border-color: ' + item.color + '"><div class="step-header">'
-                + collapseButton
                 + '<div class="step_dates">' + dates + '</div>'
                 + '<h4 class="">' + item.name + '<i class="fa fa-pencil step-edit" aria-hidden="true"></i></h4>'
                 + '</div><p class="step_description clearfix">' + self.getHTMLFormatedDescription(item.description) + '</p>'
@@ -1143,11 +1201,20 @@ class RotationRenderer {
             });
         }
 
+        // On a narrow (mobile) display the full tooltip would cover the whole
+        // chart: only show the name and dates (the description is in the
+        // transcript) and keep the tooltip inside the chart (#45).
+        const narrow = self.isNarrowViewport();
+
         option.tooltip = {
             transitionDuration: 0,
             hideDelay: 1000,
             extraCssText: "text-wrap: wrap;",
+            confine: narrow,
             position: function (pos, params, el, elRect, size) {
+                if (narrow)
+                    return { bottom: 10, left: 5 };
+
                 var obj = { bottom: 10 };
                 obj[['left', 'right'][+(pos[0] < size.viewSize[0] / 2)]] = 30;
                 return obj;
@@ -1163,7 +1230,8 @@ class RotationRenderer {
                     if (params.data.duration >= 24)
                         duration = Math.floor(params.data.duration / 12) + ' ans' + ((params.data.duration % 12) > 0 ? ' et ' + (params.data.duration % 12) + ' mois' : '');
 
-                    return params.marker + ' <b>' + params.name + '</b><div class="step_dates"><b>' + duration + '</b> (' + start + ' ➜ ' + end + ')</div><br style="clear:both">' + params.data.description.replace('’', '\'');
+                    return params.marker + ' <b>' + params.name + '</b><div class="step_dates"><b>' + duration + '</b> (' + start + ' ➜ ' + end + ')</div><br style="clear:both">'
+                        + (narrow ? '' : params.data.description.replace('’', '\''));
                 }
                 else {
                     let interventionDate = params.data.interventionDate;
@@ -1175,7 +1243,8 @@ class RotationRenderer {
                     else
                         dateString += ' (J' + days + ')';
 
-                    return params.marker + ' <b>' + params.name + '</b> - ' + dateString + '<br>' + params.data.description.replace('’', '\'');;
+                    return params.marker + ' <b>' + params.name + '</b> - ' + dateString
+                        + (narrow ? '' : '<br>' + params.data.description.replace('’', '\''));
                 }
             }
         };
@@ -1229,10 +1298,14 @@ class RotationRenderer {
             }
         };
 
-        // On a narrow (mobile) display, hide the toolbox entirely so the tools
-        // don't crowd the chart.
-        if (self.isNarrowViewport())
-            option.toolbox.show = false;
+        // On a narrow (mobile) display, only keep the transcription button so the
+        // tools don't crowd the chart, but the transcript can still be toggled (#49).
+        if (self.isNarrowViewport()) {
+            Object.entries(option.toolbox.feature).forEach(([name, feature]) => {
+                if (name !== 'myToolShowTranscription')
+                    feature.show = false;
+            });
+        }
 
         return option;
     }
@@ -1252,7 +1325,7 @@ class RotationRenderer {
         }
 
         if (!width)
-            width = this.itk_container.find('.charts').width() || window.innerWidth || 0;
+            width = this.container.querySelector('.charts')?.clientWidth || window.innerWidth || 0;
 
         return width > 0 && width < 600;
     }
@@ -1277,14 +1350,14 @@ class RotationRenderer {
     }
 
     toggleTranscription() {
-        this.itk_container.find('.mainITKContainer').toggleClass('withTranscript');
+        this.container.querySelector('.mainITKContainer').classList.toggle('withTranscript');
         this.chart.resize();
     }
 
     setContainerHeightForLayout() {
-        this.itk_container.find('.mainITKContainer')
-            .removeClass('view-horizontal view-donut')
-            .addClass('view-' + this.initialLayout);
+        const main = this.container.querySelector('.mainITKContainer');
+        main.classList.remove('view-horizontal', 'view-donut');
+        main.classList.add('view-' + this.initialLayout);
         this.chart.resize();
     }
 
